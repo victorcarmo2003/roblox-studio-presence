@@ -27,7 +27,23 @@ Sem perguntar: troque `| iex` por
 
 (ou `-NoAutostart`). Para remover, a mesma linha com `-Uninstall`.
 
-Rodar de novo atualiza para a versão mais nova.
+## Atualizar
+
+O vigia procura versão nova ao ligar e a cada 6 h; quando acha, avisa com uma notificação,
+atualiza sozinho e avisa de novo quando termina. Na mão:
+
+```powershell
+roblox-studio update          # atualiza agora
+roblox-studio update check    # só mostra a versão instalada e a disponível
+roblox-studio autoupdate off  # o vigia só avisa, não atualiza
+```
+
+A 1.0.0 não tem atualizador: rode a linha de instalação mais uma vez. A atualização baixa e
+compila o código que está na `main`, ou seja, confia em quem pode dar push nela.
+
+Para quem mantém: para lançar, suba `Version` no código e dê push na `main`. Os atualizadores
+já lançados dependem do código num arquivo só, do formato da linha `Version`, dos nomes dos
+exes e de C# 5.
 
 ## Uso
 
@@ -39,15 +55,21 @@ roblox-studio privacy show <placeId>    tira o place da lista
 roblox-studio start|stop                liga/desliga o vigia em segundo plano
 roblox-studio status                    estado e o que está no Discord agora
 roblox-studio autostart on|off          abrir o vigia junto com o Windows
+roblox-studio update [check]            atualiza para a versão mais nova (check: só consulta)
+roblox-studio autoupdate on|off         on: atualiza sozinho; off: só avisa
 ```
 
 O vigia relê a configuração a cada 5 s, então `privacy on` vale com o Studio aberto.
 
+Com algum place escondido (`privacy hide`), um place de placeId desconhecido (arquivo local,
+não publicado) também aparece como privacy on.
+
 ## Como funciona
 
 - Acha a janela `<place> - Roblox Studio` do `RobloxStudioBeta.exe`.
-- Lê o placeId no log do Studio (`%LOCALAPPDATA%\Roblox\logs\*Studio*_last.log`) e busca o
-  ícone do jogo na API de thumbnails do Roblox. Places locais não têm ícone.
+- Lê o placeId no log do processo do Studio dono da janela
+  (`%LOCALAPPDATA%\Roblox\logs\*Studio*_last.log`) e busca o ícone do jogo na API de thumbnails
+  do Roblox. Places locais não têm ícone.
 - Fala com o Discord pelo pipe `\\.\pipe\discord-ipc-N`. Quando o Studio fecha, limpa o status.
 
 ## Configuração
@@ -60,6 +82,7 @@ large_image=<chave do asset no app, ou uma URL https>
 enabled=yes|no
 privacy=on|off
 private_places=<placeIds separados por vírgula>
+autoupdate=on|off
 ```
 
 Sem `client_id` usa o app "ROBLOX" do próprio Discord: aparece "Jogando ROBLOX", com

@@ -31,8 +31,10 @@ if ($Uninstall) {
     Remove-ItemProperty -Path $RunKey -Name $RunValue -ErrorAction SilentlyContinue
     $parts = (Get-UserPath) -split ';' | Where-Object { $_ -and $_.TrimEnd('\') -ne $Dir }
     Set-UserPath ($parts -join ';')
-    foreach ($f in 'roblox-studio.exe', 'roblox-studio-presence.exe', 'roblox-studio.cs', 'presence-now.txt') {
-        Remove-Item (Join-Path $Dir $f) -ErrorAction SilentlyContinue
+    foreach ($f in 'roblox-studio.exe', 'roblox-studio-presence.exe', 'roblox-studio.cs', 'presence-now.txt',
+            'roblox-studio.exe.old', 'roblox-studio-presence.exe.old', 'roblox-studio.cs.old',
+            'update-failed.txt', 'update-notified.txt', 'update') {
+        Remove-Item (Join-Path $Dir $f) -Recurse -Force -ErrorAction SilentlyContinue
     }
     Write-Host "Removido. A configuracao ficou em $Dir\studio-presence.conf (apague se quiser)."
     return
