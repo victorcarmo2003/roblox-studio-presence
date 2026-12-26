@@ -18,6 +18,10 @@
 //   enabled=yes|no
 //   privacy=on|off
 //   private_places=<placeIds separados por virgula, sempre mostrados como privacy on>
+//   autoupdate=on|off                                        (padrao: on; off: so avisa)
+//
+// Atualizacao: baixa este arquivo da main, compila os dois alvos com o csc do Windows e
+// troca os arquivos na pasta do exe (os antigos viram .old ate a troca dar certo).
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -31,10 +35,20 @@ using System.Threading;
 using System.Web.Script.Serialization;
 using Microsoft.Win32;
 
+[assembly: System.Reflection.AssemblyTitle("Roblox Studio Presence")] // nome do app na notificacao
+
 static class RobloxStudio
 {
-    const string Version = "1.0.0";
+    const string Version = "1.1.0";
+    const string CliName = "roblox-studio";
     const string DaemonName = "roblox-studio-presence";
+    const string SourceUrl = "https://raw.githubusercontent.com/victorcarmo2003/roblox-studio-presence/main/src/roblox-studio.cs";
+    const string WatcherMutex = @"Local\RobloxStudioPresence";
+    const string UpdateMutex = @"Local\RobloxStudioPresence.update";
+    const string ReadyEvent = @"Local\RobloxStudioPresence.ready";
+    static readonly TimeSpan FirstCheck = TimeSpan.FromSeconds(30);
+    static readonly TimeSpan CheckEvery = TimeSpan.FromHours(6);
+    const string Reinstall = "irm https://raw.githubusercontent.com/victorcarmo2003/roblox-studio-presence/main/install.ps1 | iex";
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     const string RunValue = "RobloxStudioPresence";
     const string RobloxApp = "363445589247131668"; // o app "ROBLOX" do Discord
@@ -42,8 +56,7 @@ static class RobloxStudio
         + "Roblox_Studio_icon_2025.svg/500px-Roblox_Studio_icon_2025.svg.png";
 
     static string Dir { get { return AppDomain.CurrentDomain.BaseDirectory; } }
-    static readonly string ConfDir = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), @".config\roblox-studio");
+    static readonly string ConfDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), @".config\roblox-studio");
     static readonly string Conf = Path.Combine(ConfDir, "studio-presence.conf");
     static readonly string NowFile = Path.Combine(ConfDir, "presence-now.txt"); // o que o vigia esta mostrando
     static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
@@ -92,6 +105,7 @@ static class RobloxStudio
 
     static bool Privacy(Dictionary<string, string> c) { var p = Get(c, "privacy", "off"); return p == "on" || p == "minimal"; }
     static bool Enabled(Dictionary<string, string> c) { return Get(c, "enabled", "yes") != "no"; }
+    static bool AutoUpdate(Dictionary<string, string> c) { return Get(c, "autoupdate", "on") != "off"; }
 
     static List<string> PrivatePlaces(Dictionary<string, string> c)
     {
@@ -327,21 +341,322 @@ static class RobloxStudio
         return url;
     }
 
-#if DAEMON
-    static void Main()
+    // ---------- atualizacao ----------
+    static string DaemonExe { get { return Path.Combine(Dir, DaemonName + ".exe"); } }
+    static string Stage { get { return Path.Combine(Dir, "update"); } }
+    static string FailedFile { get { return Path.Combine(Dir, "update-failed.txt"); } } // versao e erro
+
+    // o que a atualizacao troca; o vigia por ultimo
+    static string[] Targets() { return new[] { Path.Combine(Dir, CliName + ".cs"), Path.Combine(Dir, CliName + ".exe"), DaemonExe }; }
+
+    class Release { public System.Version V; public string Name; public byte[] Source; }
+
+    static bool Newer(Release r) { return r.V > new System.Version(Version); }
+
+    static string FirstLine(string path)
     {
-        bool mine;
-        using (var mutex = new Mutex(true, @"Local\RobloxStudioPresence", out mine))
+        try { using (var r = new StreamReader(path)) return r.ReadLine(); }
+        catch { return null; }
+    }
+
+    static bool Acquire(Mutex m, int ms)
+    {
+        try { return m.WaitOne(ms); }
+        catch (AbandonedMutexException) { return true; } // o dono morreu: agora e nosso
+    }
+
+    // baixa o codigo da main uma vez so: os bytes conferidos aqui sao os compilados depois
+    static Release Fetch()
+    {
+        ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+        var url = new Uri(SourceUrl);
+        var req = (HttpWebRequest)WebRequest.Create(url);
+        req.UserAgent = "studio-presence";
+        req.Timeout = req.ReadWriteTimeout = 15000;
+        var clock = Stopwatch.StartNew();
+        var data = new MemoryStream();
+        using (var res = (HttpWebResponse)req.GetResponse())
         {
-            if (!mine) return;
-            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
-            Loop();
+            if (res.ResponseUri.Scheme != url.Scheme) { req.Abort(); throw new IOException("redirecionado para " + res.ResponseUri.Scheme); }
+            using (var s = res.GetResponseStream())
+            {
+                var buf = new byte[16384];
+                int n;
+                while ((n = s.Read(buf, 0, buf.Length)) > 0)
+                {
+                    data.Write(buf, 0, n);
+                    if (data.Length > 1024 * 1024 || clock.Elapsed.TotalSeconds > 60)
+                    {
+                        req.Abort();
+                        throw new IOException("download grande ou demorado demais");
+                    }
+                }
+            }
         }
+        if (data.Length < 5 * 1024) throw new IOException("download incompleto");
+        var bytes = data.ToArray();
+        var m = Regex.Match(Encoding.UTF8.GetString(bytes), @"^\s*const string Version = ""(\d+\.\d+\.\d+)"";", RegexOptions.Multiline);
+        if (!m.Success) throw new IOException("o arquivo baixado nao tem a versao");
+        return new Release { Name = m.Groups[1].Value, V = new System.Version(m.Groups[1].Value), Source = bytes };
+    }
+
+    // roda sem janela e devolve a saida
+    static string Run(string exe, string args, out int code)
+    {
+        var si = new ProcessStartInfo(exe, args);
+        si.UseShellExecute = false;
+        si.CreateNoWindow = true;
+        si.RedirectStandardOutput = si.RedirectStandardError = true;
+        var o = new StringBuilder();
+        DataReceivedEventHandler add = (s, e) => { if (e.Data != null) lock (o) o.AppendLine(e.Data); };
+        using (var p = new Process())
+        {
+            p.StartInfo = si;
+            p.OutputDataReceived += add;
+            p.ErrorDataReceived += add;
+            p.Start();
+            p.BeginOutputReadLine();
+            p.BeginErrorReadLine();
+            if (!p.WaitForExit(60000)) { p.Kill(); throw new IOException(Path.GetFileName(exe) + " nao terminou"); }
+            p.WaitForExit(); // o resto da saida
+            code = p.ExitCode;
+        }
+        lock (o) return o.ToString().Trim();
+    }
+
+    static void Compile(string flags, string name, string src)
+    {
+        int code;
+        var o = Run(Path.Combine(RuntimeEnvironment.GetRuntimeDirectory(), "csc.exe"), "/nologo " + flags
+            + " /r:System.Web.Extensions.dll \"/out:" + Path.Combine(Stage, name + ".exe") + "\" \"" + src + "\"", out code);
+        if (code != 0) throw new IOException("falhou ao compilar " + name + ".exe\r\n" + o);
+    }
+
+    // compila em update\ e confere que o comando novo roda e diz a versao esperada
+    static void Build(Release r)
+    {
+        if (Directory.Exists(Stage)) Directory.Delete(Stage, true);
+        Directory.CreateDirectory(Stage);
+        var src = Path.Combine(Stage, CliName + ".cs");
+        File.WriteAllBytes(src, r.Source);
+        Compile("/target:exe", CliName, src);
+        Compile("/target:winexe /define:DAEMON", DaemonName, src);
+        int code;
+        var o = Run(Path.Combine(Stage, CliName + ".exe"), "--version", out code);
+        if (code != 0 || o != CliName + " " + r.Name) throw new IOException("a versao compilada nao respondeu como esperado: " + o);
+    }
+
+    static void Move(string from, string to, List<string[]> done)
+    {
+        File.Move(from, to);
+        done.Add(new[] { from, to });
+    }
+
+    static void Undo(List<string[]> done)
+    {
+        for (int i = done.Count - 1; i >= 0; i--)
+            try { File.Move(done[i][1], done[i][0]); } catch { }
+        done.Clear();
+    }
+
+    // um exe rodando pode ser renomeado: o atual vira .old e o novo entra no lugar
+    static List<string[]> Swap()
+    {
+        foreach (var t in Targets()) File.Delete(t + ".old"); // preso: para aqui, sem mudar nada
+        var done = new List<string[]>();
+        try
+        {
+            foreach (var t in Targets())
+            {
+                if (File.Exists(t)) Move(t, t + ".old", done);
+                Move(Path.Combine(Stage, Path.GetFileName(t)), t, done);
+            }
+        }
+        catch { Undo(done); throw; }
+        return done;
+    }
+
+    static void Cleanup()
+    {
+        // o .old so sai se o arquivo esta no lugar; o do exe que ainda roda fica pra proxima
+        foreach (var t in Targets()) try { if (File.Exists(t)) File.Delete(t + ".old"); } catch { }
+        try { if (Directory.Exists(Stage)) Directory.Delete(Stage, true); } catch { }
+    }
+
+    // sobras de uma atualizacao (ou uma troca pela metade); nunca no meio de uma
+    static void Repair()
+    {
+        try
+        {
+            var ts = Targets();
+            if (!Directory.Exists(Stage) && !Array.Exists(ts, t => File.Exists(t + ".old"))) return;
+            using (var m = new Mutex(false, UpdateMutex))
+            {
+                if (!Acquire(m, 0)) return;
+                try
+                {
+                    foreach (var t in ts) try { if (!File.Exists(t) && File.Exists(t + ".old")) File.Move(t + ".old", t); } catch { }
+                    Cleanup();
+                }
+                finally { m.ReleaseMutex(); }
+            }
+        }
+        catch { }
+    }
+
+    static Process StartDaemon(string args)
+    {
+        var si = new ProcessStartInfo(DaemonExe, args);
+        si.UseShellExecute = true;
+        si.WorkingDirectory = Dir;
+        return Process.Start(si);
+    }
+
+    // liga o vigia novo e espera ele avisar que esta de pe; senao mata
+    static bool StartAndWaitReady()
+    {
+        using (var ready = new EventWaitHandle(false, EventResetMode.ManualReset, ReadyEvent))
+        {
+            ready.Reset();
+            Process p = null;
+            try
+            {
+                p = StartDaemon("--updated");
+                for (int i = 0; i < 100; i++) // ate 20 s
+                {
+                    if (ready.WaitOne(200)) return true;
+                    if (p.HasExited) break;
+                }
+            }
+            catch { }
+            if (p != null) { try { p.Kill(); p.WaitForExit(5000); } catch { } }
+            return false;
+        }
+    }
+
+#if DAEMON
+    static void Main(string[] args)
+    {
+        Repair();
+        bool updated = args.Length > 0 && args[0] == "--updated";
+        using (var mutex = new Mutex(false, WatcherMutex))
+        {
+            // depois de atualizar, o vigia antigo acabou de soltar o mutex: espera um pouco
+            if (!Acquire(mutex, updated ? 5000 : 0)) return;
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            Config();
+            if (updated)
+            {
+                try { using (var e = EventWaitHandle.OpenExisting(ReadyEvent)) e.Set(); } catch { }
+                Toast("Atualizado para a versao " + Version + ".");
+            }
+            Loop(mutex);
+        }
+        if (_toast != null) _toast.Join(15000); // so chega aqui depois de atualizar
+    }
+
+    static Thread _toast;
+
+    static void Toast(string text)
+    {
+        try
+        {
+            var t = new Thread(() =>
+            {
+                System.Windows.Forms.NotifyIcon n = null;
+                try
+                {
+                    n = new System.Windows.Forms.NotifyIcon();
+                    n.Icon = System.Drawing.SystemIcons.Information;
+                    n.Visible = true;
+                    n.ShowBalloonTip(10000, "Roblox Studio Presence", text, System.Windows.Forms.ToolTipIcon.Info);
+                    using (var timer = new System.Windows.Forms.Timer())
+                    {
+                        timer.Interval = 10000;
+                        timer.Tick += (s, e) => System.Windows.Forms.Application.ExitThread();
+                        timer.Start();
+                        System.Windows.Forms.Application.Run();
+                    }
+                }
+                catch { }
+                finally { if (n != null) { try { n.Visible = false; n.Dispose(); } catch { } } }
+            });
+            t.SetApartmentState(ApartmentState.STA);
+            t.IsBackground = true;
+            t.Start();
+            _toast = t;
+        }
+        catch { }
+    }
+
+    static volatile Release _checked; // resultado da thread; V == null: a checagem falhou
+    static DateTime _nextCheck = DateTime.UtcNow + FirstCheck;
+
+    // true: o vigia novo assumiu, este deve sair
+    static bool UpdateTick(Mutex watcher, Discord d, ref string last)
+    {
+        try
+        {
+            if (DateTime.UtcNow >= _nextCheck)
+            {
+                _nextCheck = DateTime.MaxValue; // uma checagem de cada vez
+                var t = new Thread(() => { try { _checked = Fetch(); } catch { _checked = new Release(); } });
+                t.IsBackground = true;
+                t.Start();
+            }
+            var r = _checked;
+            if (r == null) return false;
+            _checked = null;
+            _nextCheck = DateTime.UtcNow + (r.V == null ? TimeSpan.FromHours(1) : CheckEvery);
+            if (r.V == null || !Newer(r)) return false;
+
+            if (!AutoUpdate(Config()))
+            {
+                var notified = Path.Combine(Dir, "update-notified.txt");
+                if (FirstLine(notified) != r.Name)
+                {
+                    Toast("Versao " + r.Name + " disponivel. Rode: roblox-studio update");
+                    File.WriteAllText(notified, r.Name);
+                }
+                return false;
+            }
+            if (FirstLine(FailedFile) == r.Name) return false; // ja falhou: so na mao
+
+            using (var m = new Mutex(false, UpdateMutex))
+            {
+                if (!Acquire(m, 0)) { _nextCheck = DateTime.UtcNow.AddHours(1); return false; }
+                List<string[]> done = null;
+                bool released = false;
+                try
+                {
+                    Toast("Versao " + r.Name + " encontrada, atualizando...");
+                    Build(r);
+                    done = Swap();
+                    d.Close();
+                    watcher.ReleaseMutex();
+                    released = true;
+                    if (!StartAndWaitReady()) throw new IOException("o vigia novo nao iniciou");
+                    Cleanup();
+                    return true;
+                }
+                catch (Exception e)
+                {
+                    if (done != null) Undo(done);
+                    last = null;
+                    try { File.WriteAllText(FailedFile, r.Name + "\r\n" + e.Message + "\r\n"); } catch { }
+                    if (released && !Acquire(watcher, 5000)) return true; // outro vigia assumiu
+                    Toast("Falha ao atualizar para " + r.Name + ". Rode: roblox-studio update");
+                }
+                finally { m.ReleaseMutex(); }
+            }
+        }
+        catch { if (_nextCheck == DateTime.MaxValue) _nextCheck = DateTime.UtcNow.AddHours(1); }
+        return false;
     }
 
     static void SaveNow(string text) { try { Directory.CreateDirectory(ConfDir); File.WriteAllText(NowFile, text); } catch { } }
 
-    static void Loop()
+    static void Loop(Mutex watcher)
     {
         var c = Config();
         var d = new Discord(c["client_id"]);
@@ -350,6 +665,7 @@ static class RobloxStudio
         DateTime since = DateTime.UtcNow;
         while (true)
         {
+            if (UpdateTick(watcher, d, ref last)) return; // no topo: os continue pulam o fim
             try
             {
                 c = Config();
@@ -403,7 +719,6 @@ static class RobloxStudio
         }
     }
 #else
-    static string DaemonExe { get { return Path.Combine(Dir, DaemonName + ".exe"); } }
     static Process[] Daemons() { return Process.GetProcessesByName(DaemonName); }
 
     static void Help()
@@ -421,6 +736,8 @@ static class RobloxStudio
         Console.WriteLine("  stop                      Desliga o vigia (some do Discord)");
         Console.WriteLine("  status                    Mostra o estado e o que esta no Discord agora");
         Console.WriteLine("  autostart on|off          Liga ou desliga abrir o vigia junto com o Windows");
+        Console.WriteLine("  update [check]            Atualiza para a versao mais nova (check: so consulta)");
+        Console.WriteLine("  autoupdate on|off         on: o vigia atualiza sozinho; off: so avisa");
         Console.WriteLine("  -h, --help                Mostra esta ajuda");
         Console.WriteLine("  -v, --version             Mostra a versao");
         Console.WriteLine();
@@ -439,12 +756,84 @@ static class RobloxStudio
         Console.WriteLine(Daemons().Length > 0 ? "Vigia ligado: o Studio aparece no Discord enquanto estiver aberto." : "Nao consegui ligar o vigia.");
     }
 
-    static void Stop()
+    static bool StopDaemons()
     {
         var ds = Daemons();
         foreach (var p in ds) { try { p.Kill(); p.WaitForExit(2000); } catch { } }
         try { File.Delete(NowFile); } catch { }
-        Console.WriteLine(ds.Length > 0 ? "Vigia desligado." : "O vigia nao estava rodando.");
+        return ds.Length > 0;
+    }
+
+    static void Stop() { Console.WriteLine(StopDaemons() ? "Vigia desligado." : "O vigia nao estava rodando."); }
+
+    static int Update(string[] args)
+    {
+        bool check = args.Length == 2 && args[1].ToLowerInvariant() == "check";
+        if (args.Length != 1 && !check) { Console.WriteLine("Use: roblox-studio update [check]"); return 2; }
+        try
+        {
+            if (check)
+            {
+                var a = Fetch();
+                Console.WriteLine("instalada:  " + Version);
+                Console.WriteLine("disponivel: " + a.Name + (Newer(a) ? "  (roblox-studio update)" : ""));
+                return 0;
+            }
+            using (var m = new Mutex(false, UpdateMutex))
+            {
+                if (!Acquire(m, 0)) { Console.WriteLine("Outra atualizacao esta em andamento."); return 1; }
+                try
+                {
+                    Console.WriteLine("Procurando atualizacao...");
+                    var r = Fetch();
+                    if (!Newer(r))
+                    {
+                        try { File.Delete(FailedFile); } catch { }
+                        Console.WriteLine("Ja esta na versao mais nova (" + Version + ").");
+                        return 0;
+                    }
+                    Console.WriteLine("Compilando a versao " + r.Name + "...");
+                    Build(r);
+                    Console.WriteLine("Trocando os arquivos...");
+                    bool running = Daemons().Length > 0;
+                    var done = Swap();
+                    if (running)
+                    {
+                        Console.WriteLine("Religando o vigia...");
+                        try
+                        {
+                            StopDaemons();
+                            if (!StartAndWaitReady()) throw new IOException("o vigia novo nao iniciou");
+                        }
+                        catch { Undo(done); StartDaemon(""); throw; }
+                    }
+                    try { File.Delete(FailedFile); } catch { }
+                    Cleanup();
+                    Console.WriteLine("Atualizado para a versao " + r.Name + ".");
+                    return 0;
+                }
+                finally { m.ReleaseMutex(); }
+            }
+        }
+        catch (Exception e)
+        {
+            Console.WriteLine("Falha ao atualizar: " + e.Message);
+            Console.WriteLine("Para reinstalar: " + Reinstall);
+            return 1;
+        }
+    }
+
+    static int AutoUpdateCommand(string[] args)
+    {
+        string a = args.Length > 1 ? args[1].ToLowerInvariant() : "";
+        if (args.Length == 1) Console.WriteLine("autoupdate: " + (AutoUpdate(Config()) ? "on" : "off"));
+        else if (args.Length == 2 && (a == "on" || a == "off"))
+        {
+            WriteConfig(new Dictionary<string, string> { { "autoupdate", a } });
+            Console.WriteLine("autoupdate " + (a == "on" ? "on: o vigia atualiza sozinho" : "off: o vigia so avisa"));
+        }
+        else { Console.WriteLine("Use: roblox-studio autoupdate on|off"); return 2; }
+        return 0;
     }
 
     static string AutostartValue()
@@ -467,6 +856,12 @@ static class RobloxStudio
     {
         var c = Config();
         bool running = Daemons().Length > 0;
+        Console.WriteLine("versao:             " + Version);
+        Console.WriteLine("autoupdate:         " + (AutoUpdate(c) ? "on" : "off"));
+        var failed = FirstLine(FailedFile);
+        System.Version fv; // depois de reinstalar na mao a falha antiga nao interessa mais
+        if (failed != null && System.Version.TryParse(failed, out fv) && fv > new System.Version(Version))
+            Console.WriteLine("update que falhou:  " + failed + " (roblox-studio update)");
         Console.WriteLine("vigia:              " + (running ? "rodando" : "parado (roblox-studio start)"));
         Console.WriteLine("abre com o Windows: " + (AutostartValue() != null ? "sim" : "nao"));
         Console.WriteLine("presence:           " + (Enabled(c) ? "on" : "off"));
@@ -518,6 +913,7 @@ static class RobloxStudio
 
     static void Main(string[] args)
     {
+        Repair();
         string cmd = args.Length > 0 ? args[0].ToLowerInvariant() : "--help";
         switch (cmd)
         {
@@ -526,7 +922,9 @@ static class RobloxStudio
             case "stop": Stop(); break;
             case "status": Status(); break;
             case "autostart": Autostart(args.Length > 1 ? args[1].ToLowerInvariant() : ""); break;
-            case "-v": case "--version": case "version": Console.WriteLine("roblox-studio " + Version); break;
+            case "update": Environment.ExitCode = Update(args); break;
+            case "autoupdate": Environment.ExitCode = AutoUpdateCommand(args); break;
+            case "-v": case "--version": case "version": Console.WriteLine(CliName + " " + Version); break;
             case "-h": case "--help": case "help": case "/?": Help(); break;
             default:
                 Console.WriteLine("Comando desconhecido: " + args[0]);
