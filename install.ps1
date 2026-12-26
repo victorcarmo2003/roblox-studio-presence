@@ -80,5 +80,5 @@ if (-not $Autostart -and -not $NoAutostart) {
 Write-Step 'Ligando o vigia'
 & "$Dir\roblox-studio.exe" start
 Write-Host ''
-Write-Host 'Pronto. Abra o Roblox Studio e veja seu perfil no Discord.'
+Write-Host 'Pronto. Abra o Roblox Studio ou entre em um jogo e veja seu perfil no Discord.'
 Write-Host 'Comandos: roblox-studio --help   (num terminal novo, por causa do PATH)'
