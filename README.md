@@ -43,11 +43,15 @@ roblox-studio autostart on|off          abrir o vigia junto com o Windows
 
 O vigia relê a configuração a cada 5 s, então `privacy on` vale com o Studio aberto.
 
+Com algum place escondido (`privacy hide`), um place de placeId desconhecido (arquivo local,
+não publicado) também aparece como privacy on.
+
 ## Como funciona
 
 - Acha a janela `<place> - Roblox Studio` do `RobloxStudioBeta.exe`.
-- Lê o placeId no log do Studio (`%LOCALAPPDATA%\Roblox\logs\*Studio*_last.log`) e busca o
-  ícone do jogo na API de thumbnails do Roblox. Places locais não têm ícone.
+- Lê o placeId no log do processo do Studio dono da janela
+  (`%LOCALAPPDATA%\Roblox\logs\*Studio*_last.log`) e busca o ícone do jogo na API de thumbnails
+  do Roblox. Places locais não têm ícone.
 - Fala com o Discord pelo pipe `\\.\pipe\discord-ipc-N`. Quando o Studio fecha, limpa o status.
 
 ## Configuração

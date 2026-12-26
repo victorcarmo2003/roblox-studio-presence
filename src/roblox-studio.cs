@@ -101,6 +101,16 @@ static class RobloxStudio
         return l;
     }
 
+    static string Mode(Dictionary<string, string> c, string name, string placeId)
+    {
+        if (!Enabled(c)) return "off";
+        if (Privacy(c)) return "minimal";
+        var hidden = PrivatePlaces(c);
+        // com places escondidos e id desconhecido nao da pra saber se este e um deles: esconde
+        if (name != null && hidden.Count > 0 && (placeId == null || hidden.Contains(placeId))) return "minimal";
+        return "full";
+    }
+
     // ---------- Discord (IPC por named pipe \\.\pipe\discord-ipc-N) ----------
     class Discord
     {
@@ -183,13 +193,15 @@ static class RobloxStudio
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
 
-    // Titulo da janela do Studio mais recente (EnumWindows vai do topo pro fundo), ou null.
-    static string StudioWindow()
+    // Titulo da janela do Studio mais recente (EnumWindows vai do topo pro fundo), ou null;
+    // owner recebe o PID do processo dono dela (0 sem janela).
+    static string StudioWindow(out uint owner)
     {
         var pids = new HashSet<uint>();
         foreach (var p in Process.GetProcessesByName("RobloxStudioBeta")) { pids.Add((uint)p.Id); p.Dispose(); }
-        if (pids.Count == 0) return null;
+        if (pids.Count == 0) { owner = 0; return null; }
         string found = null;
+        uint foundPid = 0;
         EnumWindows((h, l) =>
         {
             if (!IsWindowVisible(h)) return true;
@@ -199,9 +211,10 @@ static class RobloxStudio
             var sb = new StringBuilder(512);
             GetWindowText(h, sb, 512);
             var t = sb.ToString();
-            if (t.EndsWith("Roblox Studio")) { found = t; return false; }
+            if (t.EndsWith("Roblox Studio")) { found = t; foundPid = pid; return false; }
             return true;
         }, IntPtr.Zero);
+        owner = foundPid;
         return found;
     }
 
@@ -213,44 +226,82 @@ static class RobloxStudio
         return n == "" ? null : n;
     }
 
-    // placeId do place aberto desde `since` (UTC), pelo log do Studio: um place local
-    // nao tem id, e o do place anterior nao serve.
-    static string PlaceId(DateTime since)
+    class LogState { public long Pos; public string Id; }
+    static readonly Dictionary<string, LogState> _logs = new Dictionary<string, LogState>();
+
+    // o ultimo evento vale: abrir ou fechar um place apaga o id. Ancorado no canal do log
+    // para um print() do jogo nao passar por linha do Studio.
+    static readonly Regex PlaceEvent = new Regex(@"^[^ ]+ \[FLog::(?:PlaceManager\] Start to open place"
+        + @"|ModerationController\] ModerationController onPlaceDocumentClosed"
+        + @"|StudioPublishStatusLabel\] (?:publish-status|Publish succeeded) for placeId (?<id>\d+)"
+        + @"|CloseDataModel\] Setting place ID (?<id>\d+))");
+
+    // placeId atual segundo um log do Studio; le so o que foi escrito desde a ultima vez.
+    static string LogPlaceId(string path)
+    {
+        LogState s;
+        if (!_logs.TryGetValue(path, out s)) _logs[path] = s = new LogState();
+        using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        {
+            if (fs.Length < s.Pos) { s.Pos = 0; s.Id = null; } // truncado: le de novo
+            var buf = new byte[1 << 20];
+            while (s.Pos < fs.Length)
+            {
+                fs.Position = s.Pos;
+                int n = 0, r;
+                while (n < buf.Length && (r = fs.Read(buf, n, buf.Length - n)) > 0) n += r;
+                if (n == 0) break;
+                int end = Array.LastIndexOf(buf, (byte)'\n', n - 1) + 1;
+                if (end == 0) { if (n < buf.Length) break; end = n; } // linha pela metade: fica pra depois
+                foreach (var line in Encoding.UTF8.GetString(buf, 0, end).Split('\n'))
+                {
+                    var m = PlaceEvent.Match(line);
+                    if (!m.Success) continue;
+                    var v = m.Groups["id"].Value;
+                    s.Id = v == "" || v == "0" ? null : v;
+                }
+                s.Pos += end;
+            }
+        }
+        return s.Id;
+    }
+
+    // placeId do Studio `pid`. Com varios Studios abertos o log mais recente pode ser de
+    // outro, entao o log e achado pela hora de inicio do processo, que esta no nome dele.
+    static string PlaceId(uint pid)
     {
         try
         {
+            DateTime start;
+            using (var p = Process.GetProcessById((int)pid)) start = p.StartTime.ToUniversalTime();
             var dir = new DirectoryInfo(Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Roblox\logs"));
-            FileInfo log = null;
-            foreach (var f in dir.GetFiles("*Studio*_last.log"))
-                if (log == null || f.LastWriteTimeUtc > log.LastWriteTimeUtc) log = f;
-            if (log == null) return null;
             string found = null;
-            var re = new Regex(@"(?:publish-status|Publish succeeded) for placeId (\d+)");
-            using (var fs = new FileStream(log.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-            using (var sr = new StreamReader(fs))
+            foreach (var f in dir.GetFiles("*_Studio_*_last.log"))
             {
-                string line;
-                while ((line = sr.ReadLine()) != null)
-                {
-                    if (line.IndexOf("placeId", StringComparison.Ordinal) < 0) continue;
-                    var m = re.Match(line);
-                    DateTime t;
-                    if (m.Success && line.Length > 19 && DateTime.TryParse(line.Substring(0, 19) + "Z", null,
-                            System.Globalization.DateTimeStyles.AdjustToUniversal, out t) && t >= since.AddSeconds(-120))
-                        found = m.Groups[1].Value;
-                }
+                var m = Regex.Match(f.Name, @"_(\d{8}T\d{6}Z)_Studio_");
+                DateTime t;
+                if (!m.Success || !DateTime.TryParseExact(m.Groups[1].Value, "yyyyMMdd'T'HHmmss'Z'",
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal, out t)
+                    || Math.Abs((t - start).TotalSeconds) > 3) continue;
+                var id = LogPlaceId(f.FullName);
+                if (id == null || (found != null && id != found)) return null; // na duvida, desconhecido
+                found = id;
             }
-            return found != null && found != "0" ? found : null;
+            return found;
         }
         catch { return null; }
     }
 
-    static readonly Dictionary<string, string> _icons = new Dictionary<string, string>();
+    class Icon { public string Url; public DateTime Expires; }
+    static readonly Dictionary<string, Icon> _icons = new Dictionary<string, Icon>();
 
     static string PlaceIcon(string placeId)
     {
-        if (_icons.ContainsKey(placeId)) return _icons[placeId];
+        Icon i;
+        if (!_icons.TryGetValue(placeId, out i)) _icons[placeId] = i = new Icon();
+        if (DateTime.UtcNow < i.Expires) return i.Url;
         string url = null;
         try
         {
@@ -269,8 +320,10 @@ static class RobloxStudio
                 }
             }
         }
-        catch { return null; } // sem rede: tenta de novo depois
-        _icons[placeId] = url;
+        catch { i.Expires = DateTime.UtcNow.AddMinutes(1); return i.Url; } // sem rede: tenta de novo depois
+        i.Url = url;
+        // icone enviado ("/noFilter") muda pouco; sem icone ou placeholder cinza, confere logo
+        i.Expires = DateTime.UtcNow.AddMinutes(url != null && url.EndsWith("/noFilter") ? 60 : 5);
         return url;
     }
 
@@ -301,14 +354,14 @@ static class RobloxStudio
             {
                 c = Config();
                 if (c["client_id"] != d.ClientId) { d.Close(); d.ClientId = c["client_id"]; last = null; }
-                string title = StudioWindow();
+                uint pid;
+                string title = StudioWindow(out pid);
                 string name = title == null ? null : PlaceName(title);
                 if (title != null && name != lastName) since = DateTime.UtcNow; // tempo no place atual
                 lastName = name;
-                string placeId = name != null ? PlaceId(since) : null;
+                string placeId = name != null ? PlaceId(pid) : null;
 
-                string mode = !Enabled(c) ? "off" : Privacy(c) ? "minimal" : "full";
-                if (placeId != null && PrivatePlaces(c).Contains(placeId) && mode == "full") mode = "minimal";
+                string mode = Mode(c, name, placeId);
 
                 if (title == null || mode == "off")
                 {
